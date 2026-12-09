@@ -1,0 +1,31 @@
+name: Deploy dev with OIDC
+on: workflow_dispatch
+permissions:
+  contents: read
+  id-token: write
+concurrency: branchlaunch-dev
+jobs:
+  deploy:
+    environment: branchlaunch-dev
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci && npx playwright install --with-deps chromium && az bicep install
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - shell: pwsh
+        env:
+          TARGET_SUB: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: ./scripts/lifecycle.ps1 -Action initial -Subscription $env:TARGET_SUB
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: private-deployment-evidence
+          path: evidence/runs/
+          retention-days: 3

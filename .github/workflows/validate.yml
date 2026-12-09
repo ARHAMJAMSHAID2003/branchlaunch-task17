@@ -1,0 +1,23 @@
+name: Validate BranchLaunch
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: az bicep install && az bicep lint --file infra/main.bicep && az bicep build --file infra/main.bicep --outfile /tmp/compiled.json
+      - run: npm test && npm run package
+      - run: npx playwright install --with-deps chromium && npm run test:browser
+      - uses: actions/upload-artifact@v4
+        with:
+          name: branchlaunch
+          path: |
+            build/branchlaunch.zip
+            evidence/tests/*.png

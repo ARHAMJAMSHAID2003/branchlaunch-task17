@@ -1,0 +1,50 @@
+[
+  {
+    "id": "chair",
+    "name": "Arc Task Chair",
+    "category": "Seating",
+    "material": "Powder-coated steel · woven seat",
+    "description": "A contoured back and upholstered seat support focused work at a shared desk.",
+    "image": "/images/chair.jpg"
+  },
+  {
+    "id": "desk",
+    "name": "Span Worktable",
+    "category": "Desks",
+    "material": "Solid ash · natural oil",
+    "description": "A generous work surface for small teams, with an inset channel for cables.",
+    "image": "/images/desk.jpg"
+  },
+  {
+    "id": "pendant",
+    "name": "Halo Pendant",
+    "category": "Lighting",
+    "material": "Spun aluminium · matte finish",
+    "description": "A broad shade brings soft, direct light to meeting and reading spaces.",
+    "image": "/images/pendant.jpg"
+  },
+  {
+    "id": "shelving",
+    "name": "Grid Shelving",
+    "category": "Storage",
+    "material": "Steel frame · oak shelves",
+    "description": "Open shelving divides a workspace while keeping materials close at hand.",
+    "image": "/images/shelving.jpg"
+  },
+  {
+    "id": "stool",
+    "name": "Perch Counter Stool",
+    "category": "Seating",
+    "material": "Turned timber · foot rail",
+    "description": "A compact seat for project counters, coffee breaks and casual meetings.",
+    "image": "/images/stool.jpg"
+  },
+  {
+    "id": "lamp",
+    "name": "Pivot Desk Lamp",
+    "category": "Lighting",
+    "material": "Adjustable arm · enamel",
+    "description": "An adjustable task light for detailed work and late-afternoon reading.",
+    "image": "/images/lamp.jpg"
+  }
+]

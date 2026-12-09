@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+.tools/
+.runtime/
+.env
+.env.*
+!.env.example
+.azure/
+.aws/
+test-results/
+playwright-report/
+evidence/runs/
+*.log
+*.zip
