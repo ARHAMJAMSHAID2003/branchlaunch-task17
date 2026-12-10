@@ -1,6 +1,6 @@
 {
-    "activeEnvironment":  "green",
-    "activeVersion":  "v2",
-    "previousEnvironment":  "blue",
-    "previousVersion":  "v1"
+    "activeVersion":  "v1",
+    "previousEnvironment":  null,
+    "previousVersion":  null,
+    "activeEnvironment":  "blue"
 }

@@ -1,0 +1,194 @@
+<#
+.SYNOPSIS
+Checks the standby Web App's release tag and reapplies its approved Bicep configuration if it drifts.
+
+.PARAMETER Environment
+The Azure Web App to check, blue or green. Repairs are skipped while it serves traffic.
+
+.PARAMETER ApprovedVersion
+The approved running app version and Bicep snapshot, such as v2.
+
+.PARAMETER Subscription
+The Azure subscription ID that contains the Web App.
+
+.PARAMETER PollSeconds
+The delay between checks. The default is 15 seconds.
+
+.PARAMETER Once
+Runs a single check and exits.
+
+.PARAMETER CheckOnly
+Reports the current and approved tag values without deploying changes.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [ValidateSet('blue', 'green')]
+    [string]$Environment,
+
+    [Parameter(Mandatory)]
+    [ValidatePattern('^v[0-9]+(\.[0-9]+){0,2}$')]
+    [string]$ApprovedVersion,
+
+    [Parameter(Mandatory)]
+    [guid]$Subscription,
+
+    [ValidateRange(5, 300)]
+    [int]$PollSeconds = 15,
+
+    [switch]$Once,
+    [switch]$CheckOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'routing.ps1')
+
+$Environment = $Environment.ToLowerInvariant()
+$ApprovedVersion = $ApprovedVersion.ToLowerInvariant()
+$root = Split-Path -Parent $PSScriptRoot
+$routePath = Join-Path $root 'router/route.json'
+$upstreams = Get-Content -Raw -LiteralPath (Join-Path $root 'router/upstreams.json') | ConvertFrom-Json
+$origin = [uri]$upstreams.$Environment
+$groupName = "rg-cc17-horizon-ai-$Environment"
+$standbyHealthUrl = "$($origin.AbsoluteUri.TrimEnd('/'))/health"
+$routerHealthUrl = 'http://127.0.0.1:8080/health'
+$snapshot = Join-Path $root "build/horizon-ai-$ApprovedVersion/infra"
+$parameterFile = Join-Path $snapshot "parameters/$Environment.json"
+if (!(Test-Path -LiteralPath (Join-Path $snapshot 'main.bicep') -PathType Leaf) -or
+    !(Test-Path -LiteralPath $parameterFile -PathType Leaf)) {
+    throw "The saved Bicep snapshot for $Environment $ApprovedVersion is missing."
+}
+$deploymentInputs = (Get-Content -Raw -LiteralPath $parameterFile | ConvertFrom-Json).parameters
+if ($deploymentInputs.environment.value -cne $Environment) {
+    throw "The saved parameter file does not target $Environment."
+}
+
+$az = Get-Command az -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (!$az) {
+    throw 'Azure CLI is required. Sign in with az login before checking drift.'
+}
+
+$runtimePath = Join-Path $root '.runtime'
+$null = New-Item -ItemType Directory -Path $runtimePath -Force
+$lockPath = Join-Path $runtimePath 'release.lock'
+$eventPath = Join-Path $runtimePath 'drift-events.jsonl'
+
+function Get-DriftTarget {
+    # Match the router's Azure hostname and verify ownership tags before trusting the release tag.
+    $json = & $az.Source webapp list --resource-group $groupName --subscription ($Subscription.ToString()) `
+        --query '[].{name:name,host:defaultHostName,region:location,project:tags.project,environment:tags.environment,managedBy:tags.managedBy,release:tags.release}' `
+        --output json --only-show-errors
+    if ($LASTEXITCODE -ne 0) {
+        throw "Azure CLI could not read the Web App in $groupName."
+    }
+    $apps = $json | Out-String | ConvertFrom-Json
+    $hostnameMatches = @($apps | Where-Object { $_ -and $_.host -ieq $origin.Host })
+    if ($hostnameMatches.Count -ne 1) {
+        throw "Expected one Web App matching $($origin.Host) in $groupName."
+    }
+    $app = $hostnameMatches[0]
+    if ($app.project -cne 'Horizon AI' -or $app.environment -cne $Environment -or $app.managedBy -cne 'Bicep') {
+        throw "The ownership tags on $($app.name) do not match the Horizon AI standby."
+    }
+    if (($app.region -replace '[^a-zA-Z0-9]', '') -ine $deploymentInputs.location.value) {
+        throw "The live Azure region does not match the saved configuration in $parameterFile."
+    }
+    $app
+}
+
+function Write-DriftEvent([string]$Type, [psobject]$App, [string]$Message, $RestoredTag = $null) {
+    $event = [ordered]@{
+        timestamp          = [DateTimeOffset]::UtcNow.ToString('o')
+        type               = $Type
+        environment        = $Environment
+        webApp             = $App.name
+        approvedReleaseTag = $ApprovedVersion
+        observedReleaseTag = $App.release
+        restoredReleaseTag = $RestoredTag
+        message            = $Message
+    }
+    [IO.File]::AppendAllText($eventPath, ($event | ConvertTo-Json -Compress) + [Environment]::NewLine)
+    Write-Host $Message
+}
+
+function Invoke-DriftCheck {
+    # Use the same lock as promotion and failback so a repair cannot run during either operation.
+    try {
+        $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+    }
+    catch [IO.IOException] {
+        if ($Once) { Write-Host 'Another release or recovery is in progress. Skipped this check.' }
+        return
+    }
+
+    try {
+        $route = Read-HorizonRoute $routePath
+        if ($route.activeEnvironment -ceq $Environment) {
+            if ($Once) { Write-Host "$Environment is live. Drift repair runs only on the standby." }
+            return
+        }
+        $app = Get-DriftTarget
+        if ($app.release -ceq $ApprovedVersion) {
+            if ($Once) { Write-Host "$Environment release tag matches $ApprovedVersion." }
+            return
+        }
+
+        $observed = if ($null -eq $app.release) { '(missing)' } else { $app.release }
+        $message = "Detected release tag drift on $Environment. Azure reports $observed and the approved value is $ApprovedVersion."
+        if ($CheckOnly) {
+            Write-Host $message
+            return
+        }
+        Write-DriftEvent -Type 'drift_detected' -App $app -Message $message
+
+        try {
+            # Verify the live route and the standby's build before reapplying the approved configuration.
+            $null = Wait-HorizonHealth -Client $httpClient -Url $routerHealthUrl -ExpectedEnvironment $route.activeEnvironment -Attempts 1
+            $null = Wait-HorizonHealth -Client $httpClient -Url $standbyHealthUrl -ExpectedEnvironment $Environment `
+                -ExpectedVersion $ApprovedVersion -Attempts 1
+            Confirm-HorizonRoute -Path $routePath -ExpectedRoute $route
+
+            $deployment = & (Join-Path $PSScriptRoot 'lifecycle.ps1') -Action deploy -Environment $Environment -Subscription $Subscription `
+                -InfrastructurePath $snapshot -ReleaseVersion $ApprovedVersion
+            if ($deployment.WebApp -cne $app.name -or $deployment.Environment -cne $Environment) {
+                throw 'The deployment returned an unexpected Web App.'
+            }
+
+            # Read Azure again after Bicep finishes, then check that the same app build responds.
+            $after = Get-DriftTarget
+            if ($after.release -cne $ApprovedVersion) {
+                throw "Azure still reports $($after.release) after applying $ApprovedVersion."
+            }
+            $null = Wait-HorizonHealth -Client $httpClient -Url $standbyHealthUrl -ExpectedEnvironment $Environment `
+                -ExpectedVersion $ApprovedVersion -Attempts 6
+            Write-DriftEvent -Type 'drift_repaired' -App $app -RestoredTag $after.release `
+                -Message "Restored the $Environment release tag from $observed to $ApprovedVersion and verified app health."
+        }
+        catch {
+            Write-DriftEvent -Type 'drift_repair_failed' -App $app -Message $_.Exception.Message
+            throw
+        }
+    }
+    finally {
+        $lock.Dispose()
+    }
+}
+
+$httpClient = New-HorizonHealthClient
+try {
+    if (!$Once) { Write-Host "Checking $Environment against $ApprovedVersion every $PollSeconds seconds. Press Ctrl+C to stop." }
+    do {
+        try {
+            Invoke-DriftCheck
+        }
+        catch {
+            if ($Once) { throw }
+            Write-Warning $_.Exception.Message
+        }
+        if (!$Once) { Start-Sleep -Seconds $PollSeconds }
+    } while (!$Once)
+}
+finally {
+    $httpClient.Dispose()
+}

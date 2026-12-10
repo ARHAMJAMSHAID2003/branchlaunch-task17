@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Horizon AI Operations</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/client.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="layout topbar-inner">
+      <div class="brand">Horizon AI</div>
+      <a class="app-link" href="http://localhost:8080" target="_blank" rel="noopener">Open live app</a>
+    </div>
+  </header>
+  <main class="layout">
+    <header class="page-heading">
+      <h1>Deployment dashboard</h1>
+      <p id="last-checked">Waiting for health checks…</p>
+    </header>
+    <noscript><p class="notice">Enable JavaScript to see health checks and activity.</p></noscript>
+    <p id="status-error" class="notice" role="status" hidden></p>
+
+    <div class="overview">
+      <section id="live-route" class="panel live-route" aria-labelledby="live-heading">
+        <div class="section-heading">
+          <h2 id="live-heading">Traffic routing</h2>
+          <span id="router-state" class="health" data-state="checking">Checking</span>
+        </div>
+        <p class="live-release" id="active-release">—</p>
+        <p class="secondary" id="router-detail">The local router is being checked.</p>
+        <dl class="fallback">
+          <dt>Recorded fallback</dt>
+          <dd id="fallback-release">—</dd>
+        </dl>
+      </section>
+
+      <section class="panel environments" aria-labelledby="environments-heading">
+        <h2 id="environments-heading">Azure app health</h2>
+        <div class="environment-grid">
+          <article class="environment" data-environment="blue">
+            <h3>Blue</h3>
+            <p class="version" id="blue-version">—</p>
+            <p class="health" id="blue-state" data-state="checking">Checking</p>
+            <p class="secondary" id="blue-detail"></p>
+          </article>
+          <article class="environment" data-environment="green">
+            <h3>Green</h3>
+            <p class="version" id="green-version">—</p>
+            <p class="health" id="green-state" data-state="checking">Checking</p>
+            <p class="secondary" id="green-detail"></p>
+          </article>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel activity" aria-labelledby="activity-heading">
+      <div class="section-heading activity-heading">
+        <h2 id="activity-heading">Activity</h2>
+        <div class="filters" role="group" aria-label="Filter activity">
+          <button type="button" data-source="all" aria-pressed="true">All</button>
+          <button type="button" data-source="release" aria-pressed="false">Releases</button>
+          <button type="button" data-source="rollback" aria-pressed="false">Rollbacks</button>
+          <button type="button" data-source="drift" aria-pressed="false">Drift repairs</button>
+        </div>
+      </div>
+      <p id="activity-error" class="notice" role="status" hidden></p>
+      <p id="activity-empty" class="empty">Loading activity…</p>
+      <ol id="activity-list" class="activity-list"></ol>
+    </section>
+  </main>
+</body>
+</html>

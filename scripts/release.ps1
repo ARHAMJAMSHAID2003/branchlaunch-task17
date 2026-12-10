@@ -58,14 +58,44 @@ function Invoke-ReleaseAzure([string[]]$Arguments) {
     }
 }
 
+function Write-ReleaseEvent {
+    param(
+        [string]$Type,
+        [string]$Environment,
+        [string]$Version,
+        [string]$PreviousEnvironment,
+        [string]$PreviousVersion,
+        [string]$Message
+    )
+
+    $event = [ordered]@{
+        timestamp           = [DateTimeOffset]::UtcNow.ToString('o')
+        type                = $Type
+        environment         = $Environment
+        version             = $Version
+        previousEnvironment = $PreviousEnvironment
+        previousVersion     = $PreviousVersion
+        message             = $Message
+    }
+    # The dashboard reads the same line-oriented format used by the rollback and drift scripts.
+    try {
+        [IO.File]::AppendAllText($releaseEventPath, ($event | ConvertTo-Json -Compress) + [Environment]::NewLine)
+    }
+    catch {
+        Write-Warning "Could not write the release event. $($_.Exception.Message)"
+    }
+}
+
 . (Join-Path $PSScriptRoot 'routing.ps1')
 
 # The release and monitor share this lock so they cannot switch traffic at the same time.
 $runtimePath = Join-Path $root '.runtime'
 $null = New-Item -ItemType Directory -Path $runtimePath -Force
+$releaseEventPath = Join-Path $runtimePath 'release-events.jsonl'
 $lock = [System.IO.File]::Open((Join-Path $runtimePath 'release.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
     $httpClient = New-HorizonHealthClient
+    $phase = $null
     try {
         $route = Read-HorizonRoute $routePath
         $active = $route.activeEnvironment
@@ -73,6 +103,13 @@ try {
         $current = Wait-HorizonHealth -Client $httpClient -Url $routerHealthUrl -ExpectedEnvironment $active -Attempts 1
         Confirm-HorizonRoute -Path $routePath -ExpectedRoute $route
         Write-Host "Keeping $active $($current.version) live while deploying $Version to $standby."
+        $releaseEvent = @{
+            Environment         = $standby
+            Version             = $Version
+            PreviousEnvironment = $active
+            PreviousVersion     = $current.version
+        }
+        $phase = 'staging'
 
         # Bicep prepares the standby hosting. The ZIP then installs the exact app build.
         $deployment = & $lifecyclePath -Action deploy -Environment $standby -Subscription $Subscription `
@@ -104,6 +141,9 @@ try {
             }
         }
 
+        Write-ReleaseEvent @releaseEvent -Type 'staging_passed' -Message "$standby $Version passed its direct health check. $active stayed live."
+        $phase = 'promotion'
+
         # Record both versions in the same atomic switch. The monitor can now verify the previous app.
         $promotion = New-HorizonRoute -CurrentRoute $route -ActiveEnvironment $standby -ActiveVersion $Version `
             -PreviousEnvironment $active -PreviousVersion $current.version
@@ -118,12 +158,19 @@ try {
             throw "Promotion could not be verified. Traffic was switched back to $active. $verificationError"
         }
 
+        Write-ReleaseEvent @releaseEvent -Type 'promotion_succeeded' -Message "Switched traffic from $active to $standby $Version and verified it through the router."
         [pscustomobject]@{
             ActiveEnvironment   = $standby
             Version             = $Version
             PreviousEnvironment = $active
             Url                 = 'http://localhost:8080'
         }
+    }
+    catch {
+        if ($phase) {
+            Write-ReleaseEvent @releaseEvent -Type "${phase}_failed" -Message $_.Exception.Message
+        }
+        throw
     }
     finally {
         $httpClient.Dispose()
