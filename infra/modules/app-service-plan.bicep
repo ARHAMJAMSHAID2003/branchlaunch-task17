@@ -17,4 +17,3 @@ resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
   }
 }
 output id string = plan.id
-output name string = plan.name

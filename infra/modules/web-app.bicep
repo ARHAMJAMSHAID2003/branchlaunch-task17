@@ -2,16 +2,13 @@ param name string
 param location string
 param tags object
 param planId string
-param settings object
-param minimumTlsVersion string
+param appName string
+param environment string
 
 resource app 'Microsoft.Web/sites@2024-04-01' = {
   name: name
   location: location
   kind: 'app,linux'
-  identity: {
-    type: 'SystemAssigned'
-  }
   tags: tags
   properties: {
     serverFarmId: planId
@@ -19,14 +16,19 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
     siteConfig: {
       linuxFxVersion: 'NODE|24-lts'
       appCommandLine: 'node server.cjs'
-      alwaysOn: false
       ftpsState: 'Disabled'
-      minTlsVersion: minimumTlsVersion
-      scmMinTlsVersion: minimumTlsVersion
-      appSettings: [for entry in items(settings): {
-        name: entry.key
-        value: string(entry.value)
-      }]
+      minTlsVersion: '1.2'
+      scmMinTlsVersion: '1.2'
+      appSettings: [
+        {
+          name: 'APP_NAME'
+          value: appName
+        }
+        {
+          name: 'APP_ENV'
+          value: environment
+        }
+      ]
     }
   }
 }
@@ -44,6 +46,5 @@ resource scm 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-04-01'
     allow: false
   }
 }
-output id string = app.id
 output name string = app.name
 output url string = 'https://${app.properties.defaultHostName}'

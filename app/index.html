@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Horizon AI</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, sans-serif;
+      color: #182842;
+      background: #edf2f9;
+    }
+
+    body {
+      display: grid;
+      min-block-size: 100dvh;
+      box-sizing: border-box;
+      margin: 0;
+      padding: 1.25rem;
+      place-items: center;
+    }
+
+    main {
+      --accent: #275cbe;
+      --tint: #eaf2ff;
+      --glow: #4485ff;
+      width: min(100%, 52rem);
+    }
+
+    main[data-environment="green"] {
+      --accent: #13734b;
+      --tint: #e7f7ee;
+      --glow: #2fb88b;
+    }
+
+    .hero {
+      position: relative;
+      isolation: isolate;
+      overflow: hidden;
+      padding: clamp(1.5rem, 6vw, 3.5rem);
+      border-radius: 1.5rem;
+      color: #f8fbff;
+      background: radial-gradient(ellipse at 85% 100%, var(--glow), transparent 52%), #101c36;
+    }
+
+    .hero::after {
+      position: absolute;
+      z-index: -1;
+      inset: 70% -25% auto 30%;
+      height: 18rem;
+      border: 1px solid #ffffff8c;
+      border-radius: 50%;
+      background: #101c36;
+      box-shadow: 0 -0.3rem 2rem var(--glow);
+      content: "";
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(2.75rem, 9vw, 5rem);
+      line-height: 1;
+      letter-spacing: -0.06em;
+    }
+
+    .hero p {
+      max-width: 27rem;
+      margin: 1rem 0 0;
+      color: #e0eaff;
+      line-height: 1.55;
+    }
+
+    .status {
+      margin-top: 1rem;
+      padding: clamp(1.25rem, 4vw, 2rem);
+      border: 1px solid #d5deeb;
+      border-radius: 1.25rem;
+      background: #fff;
+    }
+
+    h2 {
+      margin: 0 0 1rem;
+      font-size: 1.15rem;
+    }
+
+    dl {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1rem;
+      margin: 0;
+    }
+
+    .metric {
+      flex: 1 1 9rem;
+      padding: 1rem;
+      border: 1px solid #e1e8f2;
+      border-radius: 0.75rem;
+      background: #f6f8fc;
+    }
+
+    .metric:first-child {
+      border-color: transparent;
+      background: var(--tint);
+    }
+
+    dt {
+      color: #435779;
+      font-size: 0.875rem;
+    }
+
+    dd {
+      margin: 0.25rem 0 0;
+      font-size: 1.5rem;
+      font-weight: 650;
+    }
+
+    #environment {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      color: var(--accent);
+    }
+
+    #environment::before {
+      width: 0.55rem;
+      aspect-ratio: 1;
+      border-radius: 50%;
+      background: currentColor;
+      content: "";
+    }
+
+    fieldset {
+      margin: 1.25rem 0 0;
+      padding: 0;
+      border: 0;
+    }
+
+    legend {
+      margin-bottom: 0.5rem;
+      padding: 0;
+      color: #435779;
+      font-size: 0.875rem;
+    }
+
+    .preview-options {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .preview-options label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.5rem 0.75rem;
+      border: 1px solid #ccd9ed;
+      border-radius: 0.5rem;
+      cursor: pointer;
+    }
+
+    .preview-options label:has(:checked) {
+      border-color: var(--accent);
+      background: var(--tint);
+    }
+
+    input[type="radio"] {
+      margin: 0;
+      accent-color: var(--accent);
+    }
+  </style>
+</head>
+<body>
+  <main id="release-page">
+    <header class="hero">
+      <h1>Horizon AI</h1>
+      <p>See which environment is serving this build and which release is running.</p>
+    </header>
+    <section class="status" aria-labelledby="release-heading">
+      <h2 id="release-heading">Release overview</h2>
+      <dl>
+        <div class="metric">
+          <dt>Environment</dt>
+          <dd id="environment" aria-live="polite"><!-- environment -->Local<!-- /environment --></dd>
+        </div>
+        <div class="metric">
+          <dt>Release</dt>
+          <dd><!-- version -->v1<!-- /version --></dd>
+        </div>
+      </dl>
+      <fieldset id="preview" hidden>
+        <legend>Preview environment</legend>
+        <div class="preview-options">
+          <label><input type="radio" name="preview-environment" value="blue" checked> Blue</label>
+          <label><input type="radio" name="preview-environment" value="green"> Green</label>
+        </div>
+      </fieldset>
+    </section>
+  </main>
+  <script>
+    const page = document.getElementById('release-page');
+    const environment = document.getElementById('environment');
+    const preview = document.getElementById('preview');
+    const names = new Map([['blue', 'Blue'], ['green', 'Green']]);
+    const deployedEnvironment = environment.textContent.trim().toLowerCase();
+
+    function showEnvironment(value, isPreview = false) {
+      page.dataset.environment = value;
+      environment.textContent = names.get(value) + (isPreview ? ' preview' : '');
+    }
+
+    if (names.has(deployedEnvironment)) {
+      showEnvironment(deployedEnvironment);
+    } else if (deployedEnvironment === 'local') {
+      preview.hidden = false;
+      showEnvironment(preview.querySelector('input:checked').value, true);
+      preview.addEventListener('change', (event) => {
+        const value = event.target.value;
+        if (names.has(value)) showEnvironment(value, true);
+      });
+    }
+  </script>
+</body>
+</html>

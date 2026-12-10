@@ -3,6 +3,7 @@ dist/
 build/
 .tools/
 .runtime/
+/router/upstreams.json
 .env
 .env.*
 !.env.example
