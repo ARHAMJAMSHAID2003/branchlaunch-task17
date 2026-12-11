@@ -1,21 +1,30 @@
 'use strict';
 // runs on computer and forwards request to the selected azure web app based on the selection in route.json
 const { readFile } = require('node:fs/promises');
+const { existsSync } = require('node:fs');
 const { createServer } = require('node:http');
 const { join } = require('node:path');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
-const upstreams = require('./upstreams.json');
-
 const routeFile = join(__dirname, 'route.json');
+const upstreamFile = join(__dirname, 'upstreams.json');
+const drillFlag = join(__dirname, '../.runtime/simulate-primary-outage');
 const hostname = '127.0.0.1';
 const port = 8080;
 
-async function readActiveEnvironment() {
-  const config = JSON.parse((await readFile(routeFile, 'utf8')).replace(/^\uFEFF/, ''));
-  const target = config?.activeEnvironment;
-  return typeof target === 'string' && Object.hasOwn(upstreams, target) ? target : null;
+async function readTarget() {
+  const [route, upstreams] = await Promise.all([routeFile, upstreamFile].map(async file =>
+    JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''))
+  ));
+  const environment = route?.activeEnvironment;
+  if (environment !== 'blue' && environment !== 'green') return null;
+  if (route.recoveryActive === true) {
+    const origin = upstreams?.recovery?.url;
+    return typeof origin === 'string' && origin ? { environment: 'recovery', origin } : null;
+  }
+  const origin = upstreams?.[environment];
+  return typeof origin === 'string' && origin ? { environment, origin } : null;
 }
 
 const router = createServer(async (request, response) => {
@@ -33,15 +42,21 @@ const router = createServer(async (request, response) => {
     return;
   }
 
-  const activeEnvironment = await readActiveEnvironment().catch(() => null);
-  if (activeEnvironment === null) {
+  const target = await readTarget().catch(() => null);
+  if (target === null) {
     response.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
-    response.end('Set activeEnvironment to blue or green in router/route.json.');
+    response.end('Check the active environment and its URL in the router configuration.');
+    return;
+  }
+  response.setHeader('X-Horizon-Target', target.environment);
+  if (target.environment !== 'recovery' && existsSync(drillFlag)) {
+    response.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+    response.end('Primary region unavailable in the local recovery drill.');
     return;
   }
 
   try {
-    const upstream = await fetch(upstreams[activeEnvironment] + request.url, {
+    const upstream = await fetch(target.origin + request.url, {
       method: request.method,
       redirect: 'manual',
       signal: AbortSignal.timeout(15000),
@@ -61,7 +76,7 @@ const router = createServer(async (request, response) => {
       response.destroy();
     } else {
       response.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-      response.end(`Could not reach the ${activeEnvironment} environment.`);
+      response.end(`Could not reach the ${target.environment} environment.`);
     }
   }
 });

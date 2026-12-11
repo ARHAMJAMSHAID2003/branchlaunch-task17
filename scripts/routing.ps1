@@ -1,3 +1,8 @@
+function Test-HorizonRecoveryActive([psobject]$Route) {
+    $flag = $Route.PSObject.Properties['recoveryActive']
+    return ($null -ne $flag -and $flag.Value -is [bool] -and $flag.Value)
+}
+
 function Read-HorizonRoute([string]$Path) {
     $route = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     if ($route.activeEnvironment -isnot [string] -or $route.activeEnvironment -cnotin @('blue', 'green')) {
@@ -33,13 +38,34 @@ function New-HorizonRoute {
     $next
 }
 
-function Set-HorizonRoute([string]$Path, [psobject]$ExpectedRoute, [psobject]$NextRoute) {
+function Get-HorizonRegionalLocation([string]$UpstreamPath, [string]$Environment) {
+    if (!(Test-Path -LiteralPath $UpstreamPath -PathType Leaf)) { return }
+    $upstreams = Get-Content -LiteralPath $UpstreamPath -Raw | ConvertFrom-Json
+    $regions = $upstreams.PSObject.Properties['regions']
+    if (!$regions -or !$regions.Value) { return }
+    $entry = $regions.Value.PSObject.Properties[$Environment]
+    if (!$entry) { return }
+    if ($entry.Value -isnot [string] -or $entry.Value -cnotmatch '\A[a-z0-9]+\z') {
+        throw "Invalid regional target for $Environment in router/upstreams.json."
+    }
+    $entry.Value
+}
+
+function Get-HorizonGroupName([string]$Environment, [string]$RegionalLocation) {
+    $baseName = "rg-cc17-horizon-ai-$Environment"
+    if ($RegionalLocation) { "$baseName-$RegionalLocation" } else { $baseName }
+}
+
+function Set-HorizonJsonRecord([string]$Path, [psobject]$Expected, [psobject]$Next) {
     # Replace in one operation so health probes cannot read half a JSON document.
     $temporary = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
     $backup = "$temporary.backup"
     try {
-        [IO.File]::WriteAllText($temporary, ($NextRoute | ConvertTo-Json -Depth 10) + [Environment]::NewLine)
-        Confirm-HorizonRoute -Path $Path -ExpectedRoute $ExpectedRoute
+        [IO.File]::WriteAllText($temporary, ($Next | ConvertTo-Json -Depth 10) + [Environment]::NewLine)
+        $current = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        if (($current | ConvertTo-Json -Depth 10 -Compress) -cne ($Expected | ConvertTo-Json -Depth 10 -Compress)) {
+            throw "Configuration changed during the operation. Kept the current $Path."
+        }
         [IO.File]::Replace($temporary, $Path, $backup)
     }
     finally {
@@ -49,6 +75,10 @@ function Set-HorizonRoute([string]$Path, [psobject]$ExpectedRoute, [psobject]$Ne
             }
         }
     }
+}
+
+function Set-HorizonRoute([string]$Path, [psobject]$ExpectedRoute, [psobject]$NextRoute) {
+    Set-HorizonJsonRecord -Path $Path -Expected $ExpectedRoute -Next $NextRoute
 }
 
 function New-HorizonHealthClient {
@@ -66,6 +96,7 @@ function Wait-HorizonHealth {
         [string]$Url,
         [string]$ExpectedEnvironment,
         [string]$ExpectedVersion,
+        [string]$ExpectedTarget,
         [int]$ExpectedStatus = 200,
         [int]$Attempts = 12
     )
@@ -78,6 +109,10 @@ function Wait-HorizonHealth {
                 $status = [int]$response.StatusCode
                 if ($status -ne $ExpectedStatus) {
                     throw "Expected HTTP $ExpectedStatus but received HTTP $status."
+                }
+                if ($ExpectedTarget -and (!$response.Headers.Contains('X-Horizon-Target') -or
+                    $ExpectedTarget -cnotin @($response.Headers.GetValues('X-Horizon-Target')))) {
+                    throw "The router did not report target $ExpectedTarget."
                 }
                 $health = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
                 if ($health.environment -cne $ExpectedEnvironment -or

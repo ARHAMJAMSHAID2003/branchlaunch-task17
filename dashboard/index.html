@@ -21,6 +21,7 @@
     </header>
     <noscript><p class="notice">Enable JavaScript to see health checks and activity.</p></noscript>
     <p id="status-error" class="notice" role="status" hidden></p>
+    <p id="outage-drill" class="notice" role="status" hidden></p>
 
     <div class="overview">
       <section id="live-route" class="panel live-route" aria-labelledby="live-heading">
@@ -51,9 +52,30 @@
             <p class="health" id="green-state" data-state="checking">Checking</p>
             <p class="secondary" id="green-detail"></p>
           </article>
+          <article class="environment">
+            <h3>Recovery</h3>
+            <p class="version" id="recovery-version">—</p>
+            <p class="health" id="recovery-state" data-state="checking">Checking</p>
+            <p class="secondary" id="recovery-detail"></p>
+          </article>
         </div>
       </section>
     </div>
+
+    <section class="panel latest-release" aria-labelledby="latest-release-heading">
+      <div class="section-heading">
+        <h2 id="latest-release-heading">Latest release run</h2>
+        <span class="run-target" id="run-target"></span>
+      </div>
+      <p id="run-result" class="run-result">Waiting for release activity…</p>
+      <p id="run-detail" class="secondary"></p>
+      <ol id="run-steps" class="run-steps" hidden>
+        <li><span>Bicep deployment</span><strong id="step-infrastructure">Pending</strong></li>
+        <li><span>App upload</span><strong id="step-upload">Pending</strong></li>
+        <li><span>Staging health</span><strong id="step-health">Pending</strong></li>
+        <li><span>Traffic promotion</span><strong id="step-promotion">Pending</strong></li>
+      </ol>
+    </section>
 
     <section class="panel activity" aria-labelledby="activity-heading">
       <div class="section-heading activity-heading">

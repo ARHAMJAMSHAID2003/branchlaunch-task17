@@ -5,8 +5,16 @@ const healthLabels = new Map([
   ['healthy', 'Healthy'],
   ['unhealthy', 'Unhealthy'],
   ['unreachable', 'Unreachable'],
+  ['not_configured', 'Not configured'],
+]);
+const releaseSteps = new Map([
+  ['infrastructure', 'Deploying infrastructure'],
+  ['upload', 'Uploading the app'],
+  ['health', 'Checking staging'],
+  ['promotion', 'Verifying promotion'],
 ]);
 const eventLabels = new Map([
+  ['release_progress', ['Release progress', 'info']],
   ['staging_passed', ['Staging passed', 'success']],
   ['staging_failed', ['Staging failed', 'failure']],
   ['promotion_succeeded', ['Traffic switched', 'success']],
@@ -14,6 +22,8 @@ const eventLabels = new Map([
   ['rollback_recovered', ['Rollback verified', 'success']],
   ['rollback_blocked', ['Rollback blocked', 'failure']],
   ['rollback_unverified', ['Rollback unverified', 'failure']],
+  ['regional_recovery', ['Regional recovery verified', 'success']],
+  ['regional_recovery_unverified', ['Regional recovery unverified', 'failure']],
   ['router_unhealthy', ['Router unhealthy', 'failure']],
   ['drift_detected', ['Drift detected', 'info']],
   ['drift_repaired', ['Drift repaired', 'success']],
@@ -46,20 +56,66 @@ function showHealth(id, probe) {
 }
 
 function renderStatus(status) {
-  element('live-route').dataset.environment = status.active.environment;
+  const recovery = status.servingRecovery;
+  element('live-route').dataset.environment = recovery ? 'recovery' : status.active.environment;
   const liveVersion = status.router.state === 'healthy' ? status.router.version : status.active.version;
-  element('active-release').textContent = releaseLabel(status.active.environment, liveVersion);
+  element('active-release').textContent = recovery ? `Recovery · ${recovery.version}` : releaseLabel(status.active.environment, liveVersion);
   element('fallback-release').textContent = status.fallback
     ? releaseLabel(status.fallback.environment, status.fallback.version)
     : 'None recorded';
   showHealth('router-state', status.router);
-  element('router-detail').textContent = status.router.detail;
+  const location = recovery?.region ?? status.active.region;
+  element('router-detail').textContent = location ? `${regionName(location)}. ${status.router.detail}` : status.router.detail;
+  showNotice('outage-drill', status.simulatedOutage
+    ? 'Simulated primary-region outage. The Azure app cards show direct health checks.' : '');
   element('last-checked').textContent = `Last checked ${timeFormat.format(new Date(status.checkedAt))}`;
 
   for (const [environment, probe] of Object.entries(status.environments)) {
     element(`${environment}-version`).textContent = probe.version ?? '—';
     showHealth(`${environment}-state`, probe);
     element(`${environment}-detail`).textContent = probe.detail;
+  }
+  const standbyRecovery = status.recovery ?? {
+    state: 'not_configured', version: null, detail: 'No recovery endpoint is registered.',
+  };
+  element('recovery-version').textContent = standbyRecovery.version ?? '—';
+  showHealth('recovery-state', standbyRecovery);
+  element('recovery-detail').textContent = standbyRecovery.region
+    ? `${regionName(standbyRecovery.region)}. ${standbyRecovery.detail}`
+    : standbyRecovery.detail;
+}
+
+function regionName(region) {
+  return ({
+    indiasouthcentral: 'India South Central', malaysiawest: 'Malaysia West',
+    eastasia: 'East Asia', koreacentral: 'Korea Central', austriaeast: 'Austria East',
+    uaenorth: 'UAE North', polandcentral: 'Poland Central', swedencentral: 'Sweden Central',
+  })[region] ?? region;
+}
+
+function renderLatestRelease(event) {
+  const result = element('run-result');
+  const target = element('run-target');
+  const detail = element('run-detail');
+  target.textContent = event ? releaseLabel(event.environment, event.version) : '';
+  result.textContent = event
+    ? (event.type === 'release_progress' ? releaseSteps.get(event.step) ?? 'Release progress' : eventLabels.get(event.type)?.[0] ?? 'Release update')
+    : 'No release activity logged yet.';
+  detail.textContent = event?.message ?? '';
+  result.dataset.outcome = eventLabels.get(event?.type)?.[1] ?? 'info';
+
+  const stages = [...releaseSteps.keys()];
+  const position = stages.indexOf(event?.step);
+  element('run-steps').hidden = !event?.runId || position === -1;
+  if (position === -1 || !event?.runId) return;
+  const failed = event.type.endsWith('_failed');
+  const passed = event.type === 'staging_passed' || event.type === 'promotion_succeeded';
+  for (const [index, step] of stages.entries()) {
+    const label = element(`step-${step}`);
+    label.textContent = index < position ? 'Passed'
+      : index > position ? 'Pending'
+        : failed ? 'Failed' : passed ? 'Passed' : 'Started';
+    label.dataset.state = label.textContent.toLowerCase();
   }
 }
 
@@ -70,6 +126,9 @@ function eventContext(event) {
   }
   if (event.type === 'rollback_recovered' && event.fallbackEnvironment) {
     return `${release} → ${releaseLabel(event.fallbackEnvironment, event.fallbackVersion)}`;
+  }
+  if (event.recoveryRegion) {
+    return `${regionName(event.recoveryRegion)} · ${event.version}${event.simulation ? ' · Drill' : ''}`;
   }
   return release;
 }
@@ -153,7 +212,9 @@ async function refreshStatus() {
 
 async function refreshActivity() {
   try {
-    events = (await getJson('/api/events')).events;
+    const activity = await getJson('/api/events');
+    events = activity.events;
+    renderLatestRelease(activity.latestRelease);
     renderActivity();
     showNotice('activity-error', '');
   } catch (error) {

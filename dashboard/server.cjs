@@ -1,6 +1,7 @@
 'use strict';
 
 const { readFile } = require('node:fs/promises');
+const { existsSync } = require('node:fs');
 const { createServer } = require('node:http');
 const { join } = require('node:path');
 
@@ -22,7 +23,7 @@ async function readJson(path) {
   return JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
 }
 
-async function probeHealth(origin, expectedEnvironment, expectedVersion) {
+async function probeHealth(origin, expectedEnvironment, expectedVersion, expectedTarget) {
   try {
     const result = await fetch(new URL('/health', origin), {
       redirect: 'manual',
@@ -34,6 +35,9 @@ async function probeHealth(origin, expectedEnvironment, expectedVersion) {
 
     if (result.status !== 200) {
       return { ...probe, detail: `Health endpoint returned HTTP ${result.status}.` };
+    }
+    if (expectedTarget && result.headers.get('X-Horizon-Target') !== expectedTarget) {
+      return { ...probe, detail: 'The router did not confirm the recovery destination.' };
     }
     if (health?.status !== 'ok' || health.environment !== expectedEnvironment || !version) {
       return { ...probe, detail: 'The health response did not identify the expected app.' };
@@ -66,17 +70,32 @@ async function getStatus() {
   const active = {
     environment: route.activeEnvironment,
     version: typeof route.activeVersion === 'string' ? route.activeVersion : null,
+    region: upstreams.regions?.[route.activeEnvironment] ?? upstreams.locations?.[route.activeEnvironment] ?? null,
   };
   const hasFallback = environmentNames.includes(route.previousEnvironment) &&
     route.previousEnvironment !== active.environment && typeof route.previousVersion === 'string' && route.previousVersion;
   const fallback = hasFallback ? { environment: route.previousEnvironment, version: route.previousVersion } : null;
-  const [router, blue, green] = await Promise.all([
-    probeHealth(routerOrigin, active.environment, active.version),
+  const recoveryActive = route.recoveryActive === true;
+  const recovery = upstreams.recovery;
+  if (recoveryActive && !recovery) throw new Error('The recovery route is selected without a configured endpoint.');
+  const [router, blue, green, recoveryHealth] = await Promise.all([
+    probeHealth(routerOrigin, recoveryActive ? recovery.environment : active.environment,
+      recoveryActive ? recovery.version : active.version, recoveryActive ? 'recovery' : undefined),
     probeHealth(upstreams.blue, 'blue'),
     probeHealth(upstreams.green, 'green'),
+    recovery?.url ? probeHealth(recovery.url, recovery.environment, recovery.version) : null,
   ]);
 
-  return { checkedAt: new Date().toISOString(), active, fallback, router, environments: { blue, green } };
+  return {
+    checkedAt: new Date().toISOString(),
+    active,
+    fallback,
+    router,
+    servingRecovery: recoveryActive ? { region: recovery.region, version: recovery.version } : null,
+    recovery: recoveryHealth ? { ...recoveryHealth, region: recovery.region } : null,
+    simulatedOutage: existsSync(join(projectRoot, '.runtime/simulate-primary-outage')),
+    environments: { blue, green },
+  };
 }
 
 async function readEvents(source, filename) {
@@ -102,6 +121,8 @@ async function readEvents(source, filename) {
     events.push({
       source,
       type: record.type,
+      runId: typeof record.runId === 'string' ? record.runId : null,
+      step: typeof record.step === 'string' ? record.step : null,
       timestamp: record.timestamp,
       environment: record.environment ?? record.activeEnvironment ?? null,
       version: record.version ?? record.activeVersion ?? record.approvedReleaseTag ?? null,
@@ -112,10 +133,22 @@ async function readEvents(source, filename) {
       observedReleaseTag: record.observedReleaseTag ?? null,
       restoredReleaseTag: record.restoredReleaseTag ?? null,
       recoverySeconds: Number.isFinite(record.recoverySeconds) ? record.recoverySeconds : null,
+      recoveryRegion: record.recoveryRegion ?? null,
+      simulation: record.simulation === true,
       message: typeof record.message === 'string' ? record.message : '',
     });
   }
   return events;
+}
+
+async function getActivity() {
+  const logs = await Promise.all(Object.entries(eventFiles).map(([source, name]) => readEvents(source, name)));
+  const events = logs.flat();
+  const latestRelease = events.findLast(event => event.source === 'release') ?? null;
+  return {
+    latestRelease,
+    events: events.reverse().sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp)).slice(0, 50),
+  };
 }
 
 const dashboard = createServer(async (request, response) => {
@@ -129,12 +162,7 @@ const dashboard = createServer(async (request, response) => {
   const path = request.url.split('?')[0];
   if (path === '/api/status' || path === '/api/events') {
     try {
-      const data = path === '/api/status' ? await getStatus() : {
-        events: (await Promise.all(Object.entries(eventFiles).map(([source, name]) => readEvents(source, name))))
-          .flat()
-          .sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp))
-          .slice(0, 50),
-      };
+      const data = path === '/api/status' ? await getStatus() : await getActivity();
       response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       response.end(JSON.stringify(data));
     } catch (error) {

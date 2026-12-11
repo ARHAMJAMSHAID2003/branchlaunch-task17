@@ -48,10 +48,7 @@ $Environment = $Environment.ToLowerInvariant()
 $ApprovedVersion = $ApprovedVersion.ToLowerInvariant()
 $root = Split-Path -Parent $PSScriptRoot
 $routePath = Join-Path $root 'router/route.json'
-$upstreams = Get-Content -Raw -LiteralPath (Join-Path $root 'router/upstreams.json') | ConvertFrom-Json
-$origin = [uri]$upstreams.$Environment
-$groupName = "rg-cc17-horizon-ai-$Environment"
-$standbyHealthUrl = "$($origin.AbsoluteUri.TrimEnd('/'))/health"
+$upstreamPath = Join-Path $root 'router/upstreams.json'
 $routerHealthUrl = 'http://127.0.0.1:8080/health'
 $snapshot = Join-Path $root "build/horizon-ai-$ApprovedVersion/infra"
 $parameterFile = Join-Path $snapshot "parameters/$Environment.json"
@@ -91,8 +88,8 @@ function Get-DriftTarget {
     if ($app.project -cne 'Horizon AI' -or $app.environment -cne $Environment -or $app.managedBy -cne 'Bicep') {
         throw "The ownership tags on $($app.name) do not match the Horizon AI standby."
     }
-    if (($app.region -replace '[^a-zA-Z0-9]', '') -ine $deploymentInputs.location.value) {
-        throw "The live Azure region does not match the saved configuration in $parameterFile."
+    if (($app.region -replace '[^a-zA-Z0-9]', '') -ine $expectedLocation) {
+        throw 'The Azure region does not match the configured standby location.'
     }
     $app
 }
@@ -124,10 +121,17 @@ function Invoke-DriftCheck {
 
     try {
         $route = Read-HorizonRoute $routePath
+        if (Test-HorizonRecoveryActive $route) { return }
         if ($route.activeEnvironment -ceq $Environment) {
             if ($Once) { Write-Host "$Environment is live. Drift repair runs only on the standby." }
             return
         }
+        $upstreams = Get-Content -Raw -LiteralPath $upstreamPath | ConvertFrom-Json
+        $origin = [uri]$upstreams.$Environment
+        $regionalLocation = Get-HorizonRegionalLocation $upstreamPath $Environment
+        $expectedLocation = if ($regionalLocation) { $regionalLocation } else { $deploymentInputs.location.value }
+        $groupName = Get-HorizonGroupName $Environment $regionalLocation
+        $standbyHealthUrl = "$($origin.AbsoluteUri.TrimEnd('/'))/health"
         $app = Get-DriftTarget
         if ($app.release -ceq $ApprovedVersion) {
             if ($Once) { Write-Host "$Environment release tag matches $ApprovedVersion." }

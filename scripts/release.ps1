@@ -52,15 +52,19 @@ if (!$az) {
 }
 
 function Invoke-ReleaseAzure([string[]]$Arguments) {
-    & $az.Source @Arguments --subscription ($Subscription.ToString()) --only-show-errors
+    $ErrorActionPreference = 'Continue'
+    $output = & $az.Source @Arguments --subscription ($Subscription.ToString()) --only-show-errors 2>&1
     if ($LASTEXITCODE -ne 0) {
-        throw "Azure CLI failed while running $($Arguments[0..2] -join ' ')."
+        $details = ($output | Out-String).Trim()
+        throw "Azure CLI failed while running $($Arguments[0..2] -join ' '). $details"
     }
 }
 
 function Write-ReleaseEvent {
     param(
         [string]$Type,
+        [string]$RunId,
+        [string]$Step,
         [string]$Environment,
         [string]$Version,
         [string]$PreviousEnvironment,
@@ -68,14 +72,18 @@ function Write-ReleaseEvent {
         [string]$Message
     )
 
+    $loggedMessage = $Message -replace '(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', '<redacted-id>'
+    if ($loggedMessage.Length -gt 1200) { $loggedMessage = $loggedMessage.Substring(0, 1200) + '...' }
     $event = [ordered]@{
         timestamp           = [DateTimeOffset]::UtcNow.ToString('o')
         type                = $Type
+        runId               = $RunId
+        step                = $Step
         environment         = $Environment
         version             = $Version
         previousEnvironment = $PreviousEnvironment
         previousVersion     = $PreviousVersion
-        message             = $Message
+        message             = $loggedMessage
     }
     # The dashboard reads the same line-oriented format used by the rollback and drift scripts.
     try {
@@ -98,12 +106,14 @@ try {
     $phase = $null
     try {
         $route = Read-HorizonRoute $routePath
+        if (Test-HorizonRecoveryActive $route) { throw 'Restore the primary route before promoting another release.' }
         $active = $route.activeEnvironment
         $standby = if ($active -eq 'blue') { 'green' } else { 'blue' }
         $current = Wait-HorizonHealth -Client $httpClient -Url $routerHealthUrl -ExpectedEnvironment $active -Attempts 1
         Confirm-HorizonRoute -Path $routePath -ExpectedRoute $route
         Write-Host "Keeping $active $($current.version) live while deploying $Version to $standby."
         $releaseEvent = @{
+            RunId               = [guid]::NewGuid().ToString('N')
             Environment         = $standby
             Version             = $Version
             PreviousEnvironment = $active
@@ -112,6 +122,8 @@ try {
         $phase = 'staging'
 
         # Bicep prepares the standby hosting. The ZIP then installs the exact app build.
+        $step = 'infrastructure'
+        Write-ReleaseEvent @releaseEvent -Type 'release_progress' -Step $step -Message "Applying the saved Bicep configuration to $standby."
         $deployment = & $lifecyclePath -Action deploy -Environment $standby -Subscription $Subscription `
             -InfrastructurePath $infraPath -ReleaseVersion $Version
         if ($deployment.Environment -cne $standby -or $deployment.Release -cne $Version) {
@@ -119,15 +131,25 @@ try {
         }
         Confirm-HorizonRoute -Path $routePath -ExpectedRoute $route
         $targetArgs = @('--resource-group', $deployment.ResourceGroup, '--name', $deployment.WebApp)
-        Invoke-ReleaseAzure (@('webapp', 'deploy') + $targetArgs + @('--src-path', $zipPath, '--type', 'zip', '--output', 'none'))
+        $step = 'upload'
+        Write-ReleaseEvent @releaseEvent -Type 'release_progress' -Step $step -Message "Uploading $Version to $standby."
+        Write-Host "Uploading $Version to $standby."
+        # Wait for the ZIP deployment. The direct health check handles Linux startup.
+        Invoke-ReleaseAzure (@('webapp', 'deploy') + $targetArgs + @(
+            '--src-path', $zipPath, '--type', 'zip', '--track-status', 'false', '--timeout', '300000', '--output', 'none'
+        ))
 
         # Test the app's direct Azure URL before making it reachable through the router.
+        $step = 'health'
+        Write-ReleaseEvent @releaseEvent -Type 'release_progress' -Step $step -Message "Checking the direct health URL for $standby $Version."
         $standbyHealthUrl = "$($deployment.Url.TrimEnd('/'))/health"
-        $null = Wait-HorizonHealth -Client $httpClient -Url $standbyHealthUrl -ExpectedEnvironment $standby -ExpectedVersion $Version
+        Write-Host "Upload finished. Waiting for $standby $Version to report healthy."
+        $null = Wait-HorizonHealth -Client $httpClient -Url $standbyHealthUrl -ExpectedEnvironment $standby -ExpectedVersion $Version -Attempts 72
         Write-Host "$standby $Version passed its direct health check."
 
         if ($SimulateStagingFailure) {
             Confirm-HorizonRoute -Path $routePath -ExpectedRoute $route
+            Write-ReleaseEvent @releaseEvent -Type 'release_progress' -Step $step -Message "Running the simulated HTTP 503 check on $standby."
             # The app reads this flag on startup. Poll for its deliberate HTTP 503 after the restart.
             try {
                 Invoke-ReleaseAzure (@('webapp', 'config', 'appsettings', 'set') + $targetArgs +
@@ -141,8 +163,10 @@ try {
             }
         }
 
-        Write-ReleaseEvent @releaseEvent -Type 'staging_passed' -Message "$standby $Version passed its direct health check. $active stayed live."
+        Write-ReleaseEvent @releaseEvent -Type 'staging_passed' -Step $step -Message "$standby $Version passed its direct health check. $active stayed live."
         $phase = 'promotion'
+        $step = 'promotion'
+        Write-ReleaseEvent @releaseEvent -Type 'release_progress' -Step $step -Message "Switching traffic to $standby $Version and checking the router."
 
         # Record both versions in the same atomic switch. The monitor can now verify the previous app.
         $promotion = New-HorizonRoute -CurrentRoute $route -ActiveEnvironment $standby -ActiveVersion $Version `
@@ -158,7 +182,7 @@ try {
             throw "Promotion could not be verified. Traffic was switched back to $active. $verificationError"
         }
 
-        Write-ReleaseEvent @releaseEvent -Type 'promotion_succeeded' -Message "Switched traffic from $active to $standby $Version and verified it through the router."
+        Write-ReleaseEvent @releaseEvent -Type 'promotion_succeeded' -Step $step -Message "Switched traffic from $active to $standby $Version and verified it through the router."
         [pscustomobject]@{
             ActiveEnvironment   = $standby
             Version             = $Version
@@ -168,7 +192,7 @@ try {
     }
     catch {
         if ($phase) {
-            Write-ReleaseEvent @releaseEvent -Type "${phase}_failed" -Message $_.Exception.Message
+            Write-ReleaseEvent @releaseEvent -Type "${phase}_failed" -Step $step -Message $_.Exception.Message
         }
         throw
     }

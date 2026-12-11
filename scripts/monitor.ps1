@@ -22,12 +22,56 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 $routePath = Join-Path $root 'router/route.json'
-$upstreams = Get-Content -LiteralPath (Join-Path $root 'router/upstreams.json') -Raw | ConvertFrom-Json
+$upstreamPath = Join-Path $root 'router/upstreams.json'
 $routerHealthUrl = 'http://127.0.0.1:8080/health'
 $runtimePath = Join-Path $root '.runtime'
 $null = New-Item -ItemType Directory -Path $runtimePath -Force
 $lockPath = Join-Path $runtimePath 'release.lock'
 $eventPath = Join-Path $runtimePath 'rollback-events.jsonl'
+$drillFlag = Join-Path $runtimePath 'simulate-primary-outage'
+
+function Get-PrimaryHealth([psobject]$Upstreams, [string]$Environment, [bool]$Simulation) {
+    if ($Simulation) { return }
+    try {
+        Wait-HorizonHealth -Client $httpClient -Url "$($Upstreams.$Environment.TrimEnd('/'))/health" `
+            -ExpectedEnvironment $Environment -Attempts 1
+    } catch {
+        Write-Verbose $_.Exception.Message
+    }
+}
+
+function Invoke-RegionalFailover([psobject]$Route, [psobject]$Upstreams, [bool]$Simulation) {
+    $entry = $Upstreams.PSObject.Properties['recovery']
+    if (!$entry -or !$entry.Value) {
+        return @{ Type = 'rollback_blocked'; Message = 'Both primary apps are unavailable. No cross-region recovery app is registered.' }
+    }
+    $site = $entry.Value
+    if ($site.environment -cne $Route.activeEnvironment -or $site.version -cne $Route.activeVersion) {
+        return @{ Type = 'rollback_blocked'; Message = 'Both primary apps are unavailable. The recovery copy does not match the recorded live release.' }
+    }
+    try {
+        $null = Wait-HorizonHealth -Client $httpClient -Url "$($site.url.TrimEnd('/'))/health" `
+            -ExpectedEnvironment $site.environment -ExpectedVersion $site.version -Attempts 1
+    } catch {
+        return @{ Type = 'rollback_blocked'; Message = "Both primary apps are unavailable. Recovery health check failed. $($_.Exception.Message)" }
+    }
+
+    $next = $Route | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+    $next | Add-Member -NotePropertyName recoveryActive -NotePropertyValue $true -Force
+    Set-HorizonRoute -Path $routePath -ExpectedRoute $Route -NextRoute $next
+    $result = @{ RecoveryRegion = $site.region; Simulation = $Simulation }
+    try {
+        $null = Wait-HorizonHealth -Client $httpClient -Url $routerHealthUrl -ExpectedEnvironment $site.environment `
+            -ExpectedVersion $site.version -ExpectedTarget 'recovery' -Attempts 3
+        $result.Type = 'regional_recovery'
+        $result.Message = "Both primary checks failed. Recovery served $($site.version) from $($site.region)."
+        $result.RecoveredAt = [DateTimeOffset]::UtcNow
+    } catch {
+        $result.Type = 'regional_recovery_unverified'
+        $result.Message = "Selected recovery in $($site.region), but the router did not verify it. $($_.Exception.Message)"
+    }
+    $result
+}
 
 function Read-MonitoredRoute {
     $route = Read-HorizonRoute $routePath
@@ -53,18 +97,17 @@ function Invoke-HorizonFailback([psobject]$Route) {
 
     try {
         Confirm-HorizonRoute -Path $routePath -ExpectedRoute $Route
+        if (Test-HorizonRecoveryActive $Route) {
+            return @{ Type = 'rollback_blocked'; Message = 'The recovery route is unhealthy. A return to the primary region requires verification.' }
+        }
+        $upstreams = Get-Content -LiteralPath $upstreamPath -Raw | ConvertFrom-Json
         $active = $Route.activeEnvironment
+        $other = if ($active -ceq 'blue') { 'green' } else { 'blue' }
         $fallback = $Route.previousEnvironment
-        $activeUrl = "$($upstreams.$active.TrimEnd('/'))/health"
+        $simulation = Test-Path -LiteralPath $drillFlag -PathType Leaf
 
         # If the active Azure app is healthy, switching the router cannot fix the path to it.
-        $directHealth = $null
-        try {
-            $directHealth = Wait-HorizonHealth -Client $httpClient -Url $activeUrl -ExpectedEnvironment $active -Attempts 1
-        }
-        catch {
-            $directError = $_.Exception.Message
-        }
+        $directHealth = Get-PrimaryHealth $upstreams $active $simulation
         if ($directHealth) {
             return @{
                 Type = 'router_unhealthy'
@@ -72,18 +115,12 @@ function Invoke-HorizonFailback([psobject]$Route) {
             }
         }
 
-        if ($fallback -isnot [string] -or $fallback -cnotin @('blue', 'green') -or $fallback -ceq $active -or
-            $Route.previousVersion -isnot [string] -or !$Route.previousVersion) {
-            return @{ Type = 'rollback_blocked'; Message = "$directError No eligible fallback is recorded." }
+        $otherHealth = Get-PrimaryHealth $upstreams $other $simulation
+        if (!$otherHealth) {
+            return Invoke-RegionalFailover $Route $upstreams $simulation
         }
-
-        $fallbackUrl = "$($upstreams.$fallback.TrimEnd('/'))/health"
-        try {
-            $null = Wait-HorizonHealth -Client $httpClient -Url $fallbackUrl -ExpectedEnvironment $fallback `
-                -ExpectedVersion $Route.previousVersion -Attempts 1
-        }
-        catch {
-            return @{ Type = 'rollback_blocked'; Message = "Fallback check failed. $($_.Exception.Message) Traffic stayed on $active." }
+        if ($fallback -cne $other -or !$Route.previousVersion -or $otherHealth.version -cne $Route.previousVersion) {
+            return @{ Type = 'rollback_blocked'; Message = "$other is reachable on $($otherHealth.version), but it does not match the recorded fallback. Traffic stayed on $active." }
         }
 
         # Retire the failed release as a fallback until it has been fixed and promoted again.
@@ -113,7 +150,7 @@ function Invoke-HorizonFailback([psobject]$Route) {
 
 function Write-RollbackEvent([hashtable]$Result, [psobject]$Route, [DateTimeOffset]$FirstFailure) {
     $recoverySeconds = $null
-    if ($Result.Type -eq 'rollback_recovered') {
+    if ($Result.Type -in @('rollback_recovered', 'regional_recovery')) {
         $recoverySeconds = [Math]::Round(($Result.RecoveredAt - $FirstFailure).TotalSeconds, 2)
     }
     $event = [ordered]@{
@@ -125,6 +162,8 @@ function Write-RollbackEvent([hashtable]$Result, [psobject]$Route, [DateTimeOffs
         fallbackVersion     = $Route.previousVersion
         firstFailureAt     = $FirstFailure.ToString('o')
         recoverySeconds    = $recoverySeconds
+        recoveryRegion     = $Result['RecoveryRegion']
+        simulation         = $Result['Simulation']
         message            = $Result.Message
     }
     [IO.File]::AppendAllText($eventPath, ($event | ConvertTo-Json -Compress) + [Environment]::NewLine)
@@ -168,8 +207,9 @@ try {
 
         $probeStartedAt = [DateTimeOffset]::UtcNow
         try {
+            $expectedTarget = if (Test-HorizonRecoveryActive $route) { 'recovery' } else { '' }
             $null = Wait-HorizonHealth -Client $httpClient -Url $routerHealthUrl -ExpectedEnvironment $route.activeEnvironment `
-                -ExpectedVersion $route.activeVersion -Attempts 1
+                -ExpectedVersion $route.activeVersion -ExpectedTarget $expectedTarget -Attempts 1
             $failures = 0
             $lastEventType = $null
         }

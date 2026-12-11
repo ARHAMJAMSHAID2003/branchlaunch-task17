@@ -5,10 +5,12 @@ param environment string
 
 param location string
 param releaseVersion string = 'v1'
+param regionalRecovery bool = false
 
 var appName = 'Horizon AI'
 var appSlug = 'horizon-ai'
-var groupName = 'rg-cc17-${appSlug}-${environment}'
+var groupBaseName = 'rg-cc17-${appSlug}-${environment}'
+var groupName = regionalRecovery ? '${groupBaseName}-${location}' : groupBaseName
 var planResourceName = 'asp-${appSlug}-${environment}'
 var webAppPrefix = 'app-${appSlug}-${environment}'
 var tags = {
@@ -16,6 +18,7 @@ var tags = {
   environment: environment
   managedBy: 'Bicep'
   release: releaseVersion
+  demoStatus: 'verified'
 }
 
 resource group 'Microsoft.Resources/resourceGroups@2024-03-01' = {

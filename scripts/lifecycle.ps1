@@ -16,7 +16,12 @@ param(
     [string]$InfrastructurePath,
 
     [ValidatePattern('^v[0-9]+(\.[0-9]+){0,2}$')]
-    [string]$ReleaseVersion
+    [string]$ReleaseVersion,
+
+    [ValidatePattern('\A[a-z0-9]+\z')]
+    [string]$DeploymentRegion,
+
+    [switch]$RegionalRecovery
 )
 
 Set-StrictMode -Version Latest
@@ -29,6 +34,7 @@ if (!$az) {
 
 $Environment = $Environment.ToLowerInvariant()
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'routing.ps1')
 # Standalone commands use the working template. Release automation supplies its saved snapshot.
 if (!$InfrastructurePath) {
     $InfrastructurePath = Join-Path $root 'infra'
@@ -40,17 +46,36 @@ if ($profile.environment.value -cne $Environment) {
     throw "The environment in the parameter file must be $Environment."
 }
 
-$groupName = "rg-cc17-horizon-ai-$Environment"
+$deploymentName = "horizon-ai-$Environment"
+$regionalLocation = $null
+if ($DeploymentRegion) {
+    if ($RegionalRecovery) { $regionalLocation = $DeploymentRegion }
+} elseif ($RegionalRecovery) {
+    throw 'Specify -DeploymentRegion with -RegionalRecovery.'
+} else {
+    $regionalLocation = Get-HorizonRegionalLocation (Join-Path $root 'router/upstreams.json') $Environment
+}
+$location = if ($regionalLocation) { $regionalLocation } elseif ($DeploymentRegion) { $DeploymentRegion } else { $profile.location.value }
+$groupName = Get-HorizonGroupName $Environment $regionalLocation
+if ($regionalLocation) { $deploymentName = "$deploymentName-$regionalLocation" }
 $planName = "asp-horizon-ai-$Environment"
 $appPrefix = "app-horizon-ai-$Environment"
 $deploymentArgs = @(
-    '--name', "horizon-ai-$Environment",
-    '--location', $profile.location.value,
+    '--name', $deploymentName,
+    '--location', $location,
     '--template-file', $templateFile,
     '--parameters', "@$parameterFile"
 )
 if ($ReleaseVersion) {
     $deploymentArgs += "releaseVersion=$ReleaseVersion"
+}
+if ($regionalLocation) {
+    if ($Action -ne 'verify' -and (Get-Content -LiteralPath $templateFile -Raw) -cnotmatch '(?m)^param regionalRecovery bool\b') {
+        throw 'Package this release with the regional recovery Bicep template before deploying to an alternate region.'
+    }
+    $deploymentArgs += @("location=$location", 'regionalRecovery=true')
+} elseif ($DeploymentRegion -and $DeploymentRegion -cne $profile.location.value) {
+    throw 'A different location requires -RegionalRecovery to use a distinct resource group.'
 }
 
 function Invoke-AzureCli([string[]]$Arguments) {
@@ -100,7 +125,23 @@ function Get-VerifiedDeployment {
 }
 
 function Deploy-Horizon {
-    Invoke-AzureCli (@('deployment', 'sub', 'create') + $deploymentArgs + @('--output', 'none'))
+    # Keep ARM's error details so recovery can recognize a capacity conflict specifically.
+    $arguments = @('deployment', 'sub', 'create') + $deploymentArgs + @('--output', 'none')
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $result = & $az.Source @arguments --subscription ($Subscription.ToString()) --only-show-errors 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousPreference }
+    if ($exitCode -ne 0) {
+        $details = $result | Out-String
+        $failure = [InvalidOperationException]::new("Azure CLI failed deploying $Environment. $details")
+        if ($details -match 'No available instances to satisfy this request|\b03029\b') {
+            $failure.Data['HorizonCapacityUnavailable'] = $true
+        }
+        throw $failure
+    }
     Get-VerifiedDeployment
 }
 
