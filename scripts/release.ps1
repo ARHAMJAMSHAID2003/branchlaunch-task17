@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
 Deploys a packaged Horizon AI release to standby and promotes it after health checks pass.
+Updates the cross-region copy after promotion when a recovery site is already configured.
 
 .PARAMETER Version
 The version packaged by package.ps1, such as v2. Its ZIP and Bicep snapshot must both exist.
@@ -38,6 +39,7 @@ $releasePath = Join-Path $root "build/$releaseName"
 $zipPath = Join-Path $releasePath "$releaseName.zip"
 $infraPath = Join-Path $releasePath 'infra'
 $routePath = Join-Path $root 'router/route.json'
+$upstreamPath = Join-Path $root 'router/upstreams.json'
 $lifecyclePath = Join-Path $PSScriptRoot 'lifecycle.ps1'
 $routerHealthUrl = 'http://127.0.0.1:8080/health'
 
@@ -173,7 +175,7 @@ try {
             -PreviousEnvironment $active -PreviousVersion $current.version
         Set-HorizonRoute -Path $routePath -ExpectedRoute $route -NextRoute $promotion
         try {
-            $null = Wait-HorizonHealth -Client $httpClient -Url $routerHealthUrl -ExpectedEnvironment $standby -ExpectedVersion $Version -Attempts 3
+            $null = Wait-HorizonHealth -Client $httpClient -Url $routerHealthUrl -ExpectedEnvironment $standby -ExpectedVersion $Version -ExpectedTarget $standby -Attempts 3
         }
         catch {
             $verificationError = $_.Exception.Message
@@ -183,11 +185,12 @@ try {
         }
 
         Write-ReleaseEvent @releaseEvent -Type 'promotion_succeeded' -Step $step -Message "Switched traffic from $active to $standby $Version and verified it through the router."
-        [pscustomobject]@{
+        $releaseResult = [pscustomobject]@{
             ActiveEnvironment   = $standby
             Version             = $Version
             PreviousEnvironment = $active
             Url                 = 'http://localhost:8080'
+            RecoverySync        = 'Not configured'
         }
     }
     catch {
@@ -203,3 +206,23 @@ try {
 finally {
     $lock.Dispose()
 }
+
+# The standalone recovery deploy acquires the same lock and verifies that the promotion is still current.
+try {
+    $upstreams = Get-Content -LiteralPath $upstreamPath -Raw | ConvertFrom-Json
+    $configuredRecovery = $upstreams.PSObject.Properties['recovery']
+    if ($configuredRecovery -and $configuredRecovery.Value) {
+        Write-ReleaseEvent @releaseEvent -Type 'release_progress' -Step 'recovery' -Message "Updating the cross-region copy of $standby $Version."
+        $recovery = & (Join-Path $PSScriptRoot 'deploy-recovery.ps1') -Subscription $Subscription -ExpectedRoute $promotion
+        $releaseResult.RecoverySync = 'Verified'
+        Write-ReleaseEvent @releaseEvent -Type 'recovery_sync_succeeded' -Step 'recovery' `
+            -Message "Verified $standby $Version in the recovery region $($recovery.Region)."
+    }
+}
+catch {
+    $releaseResult.RecoverySync = 'Failed'
+    $message = "Promotion was verified, but cross-region sync failed. $($_.Exception.Message)"
+    Write-ReleaseEvent @releaseEvent -Type 'recovery_sync_failed' -Step 'recovery' -Message $message
+    Write-Warning "$message Run scripts/deploy-recovery.ps1 to retry the current production release."
+}
+$releaseResult

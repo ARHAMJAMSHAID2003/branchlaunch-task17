@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-Monitors the live Horizon AI URL and switches to the recorded healthy fallback.
+Monitors the live Horizon AI URL and switches to an approved rollback or cross-region copy.
 
 .DESCRIPTION
 Run this in a separate PowerShell window while the local router is running.
-Three consecutive failed checks trigger direct probes of both Azure apps.
+Three consecutive failed checks trigger direct probes. A regional outage drill goes straight to cross-region recovery.
 Recovery events are written to .runtime/rollback-events.jsonl.
 
 .PARAMETER PollSeconds
@@ -30,8 +30,7 @@ $lockPath = Join-Path $runtimePath 'release.lock'
 $eventPath = Join-Path $runtimePath 'rollback-events.jsonl'
 $drillFlag = Join-Path $runtimePath 'simulate-primary-outage'
 
-function Get-PrimaryHealth([psobject]$Upstreams, [string]$Environment, [bool]$Simulation) {
-    if ($Simulation) { return }
+function Get-PrimaryHealth([psobject]$Upstreams, [string]$Environment) {
     try {
         Wait-HorizonHealth -Client $httpClient -Url "$($Upstreams.$Environment.TrimEnd('/'))/health" `
             -ExpectedEnvironment $Environment -Attempts 1
@@ -40,20 +39,20 @@ function Get-PrimaryHealth([psobject]$Upstreams, [string]$Environment, [bool]$Si
     }
 }
 
-function Invoke-RegionalFailover([psobject]$Route, [psobject]$Upstreams, [bool]$Simulation) {
+function Invoke-RegionalFailover([psobject]$Route, [psobject]$Upstreams, [bool]$Simulation, [string]$Reason) {
     $entry = $Upstreams.PSObject.Properties['recovery']
     if (!$entry -or !$entry.Value) {
-        return @{ Type = 'rollback_blocked'; Message = 'Both primary apps are unavailable. No cross-region recovery app is registered.' }
+        return @{ Type = 'rollback_blocked'; Message = "$Reason No cross-region recovery app is registered." }
     }
     $site = $entry.Value
     if ($site.environment -cne $Route.activeEnvironment -or $site.version -cne $Route.activeVersion) {
-        return @{ Type = 'rollback_blocked'; Message = 'Both primary apps are unavailable. The recovery copy does not match the recorded live release.' }
+        return @{ Type = 'rollback_blocked'; Message = "$Reason The recovery copy does not match $($Route.activeEnvironment) $($Route.activeVersion) (production)." }
     }
     try {
         $null = Wait-HorizonHealth -Client $httpClient -Url "$($site.url.TrimEnd('/'))/health" `
             -ExpectedEnvironment $site.environment -ExpectedVersion $site.version -Attempts 1
     } catch {
-        return @{ Type = 'rollback_blocked'; Message = "Both primary apps are unavailable. Recovery health check failed. $($_.Exception.Message)" }
+        return @{ Type = 'rollback_blocked'; Message = "$Reason Recovery health check failed. $($_.Exception.Message)" }
     }
 
     $next = $Route | ConvertTo-Json -Depth 10 | ConvertFrom-Json
@@ -64,7 +63,7 @@ function Invoke-RegionalFailover([psobject]$Route, [psobject]$Upstreams, [bool]$
         $null = Wait-HorizonHealth -Client $httpClient -Url $routerHealthUrl -ExpectedEnvironment $site.environment `
             -ExpectedVersion $site.version -ExpectedTarget 'recovery' -Attempts 3
         $result.Type = 'regional_recovery'
-        $result.Message = "Both primary checks failed. Recovery served $($site.version) from $($site.region)."
+        $result.Message = "$Reason Cross-region recovery is serving $($site.environment) $($site.version) from $($site.region)."
         $result.RecoveredAt = [DateTimeOffset]::UtcNow
     } catch {
         $result.Type = 'regional_recovery_unverified'
@@ -105,22 +104,28 @@ function Invoke-HorizonFailback([psobject]$Route) {
         $other = if ($active -ceq 'blue') { 'green' } else { 'blue' }
         $fallback = $Route.previousEnvironment
         $simulation = Test-Path -LiteralPath $drillFlag -PathType Leaf
+        if ($simulation) {
+            return Invoke-RegionalFailover $Route $upstreams $true 'The primary-region outage drill is active.'
+        }
 
         # If the active Azure app is healthy, switching the router cannot fix the path to it.
-        $directHealth = Get-PrimaryHealth $upstreams $active $simulation
-        if ($directHealth) {
+        $directHealth = Get-PrimaryHealth $upstreams $active
+        if ($directHealth -and $directHealth.version -ceq $Route.activeVersion) {
             return @{
                 Type = 'router_unhealthy'
                 Message = "Router checks for $active $($Route.activeVersion) failed, but the direct app check passed for $($directHealth.version). Traffic stayed on $active."
             }
         }
 
-        $otherHealth = Get-PrimaryHealth $upstreams $other $simulation
-        if (!$otherHealth) {
-            return Invoke-RegionalFailover $Route $upstreams $simulation
-        }
-        if ($fallback -cne $other -or !$Route.previousVersion -or $otherHealth.version -cne $Route.previousVersion) {
-            return @{ Type = 'rollback_blocked'; Message = "$other is reachable on $($otherHealth.version), but it does not match the recorded fallback. Traffic stayed on $active." }
+        $otherHealth = Get-PrimaryHealth $upstreams $other
+        if (!$otherHealth -or $fallback -cne $other -or !$Route.previousVersion -or
+            $otherHealth.version -cne $Route.previousVersion) {
+            $reason = if ($otherHealth) {
+                "$other $($otherHealth.version) is reachable but is not the approved rollback target."
+            } else {
+                'The primary release and the local fallback are unavailable.'
+            }
+            return Invoke-RegionalFailover $Route $upstreams $false $reason
         }
 
         # Retire the failed release as a fallback until it has been fixed and promoted again.

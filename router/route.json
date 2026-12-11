@@ -1,6 +1,7 @@
 {
-    "activeVersion":  "v1",
-    "previousEnvironment":  null,
-    "previousVersion":  null,
-    "activeEnvironment":  "blue"
+    "activeVersion":  "v4",
+    "previousEnvironment":  "green",
+    "previousVersion":  "v3",
+    "activeEnvironment":  "blue",
+    "recoveryActive":  false
 }

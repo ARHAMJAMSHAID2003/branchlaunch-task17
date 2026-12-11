@@ -1,9 +1,15 @@
 <#
 .SYNOPSIS
 Deploys the cross-region F1 recovery app with the same ZIP as the verified live release.
+
+.PARAMETER ExpectedRoute
+The route verified by the release script. Skip deployment if production has changed since promotion.
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$Subscription)
+param(
+    [Parameter(Mandatory)][guid]$Subscription,
+    [psobject]$ExpectedRoute
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -26,6 +32,7 @@ $runtimePath = Join-Path $root '.runtime'
 $null = New-Item -Path $runtimePath -ItemType Directory -Force
 $lock = [IO.File]::Open((Join-Path $runtimePath 'release.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
+    if ($ExpectedRoute) { Confirm-HorizonRoute -Path $routePath -ExpectedRoute $ExpectedRoute }
     $route = Read-HorizonRoute $routePath
     if (Test-HorizonRecoveryActive $route) { throw 'Restore the primary route before updating the recovery app.' }
     $upstreams = Get-Content -LiteralPath $upstreamPath -Raw | ConvertFrom-Json
@@ -44,7 +51,7 @@ try {
     $client = New-HorizonHealthClient
     try {
         $null = Wait-HorizonHealth -Client $client -Url 'http://127.0.0.1:8080/health' -ExpectedEnvironment $route.activeEnvironment `
-            -ExpectedVersion $version -Attempts 1
+            -ExpectedVersion $version -ExpectedTarget $route.activeEnvironment -Attempts 1
         $templatePath = Join-Path $root 'infra/recovery.bicep'
         $expectedGroup = "rg-cc17-horizon-ai-recovery-$region"
         $exists = Invoke-RecoveryDeploymentAzure @('group', 'exists', '--name', $expectedGroup, '--output', 'tsv')
@@ -72,8 +79,8 @@ try {
         Confirm-HorizonRoute -Path $routePath -ExpectedRoute $route
         Write-Host "Publishing the saved $version ZIP to $appName."
         $null = Invoke-RecoveryDeploymentAzure @('webapp', 'deploy', '--resource-group', $groupName, '--name', $appName,
-            '--src-path', $zip, '--type', 'zip', '--output', 'none')
-        $null = Wait-HorizonHealth -Client $client -Url "$url/health" -ExpectedEnvironment $route.activeEnvironment -ExpectedVersion $version
+            '--src-path', $zip, '--type', 'zip', '--track-status', 'false', '--timeout', '300000', '--output', 'none')
+        $null = Wait-HorizonHealth -Client $client -Url "$url/health" -ExpectedEnvironment $route.activeEnvironment -ExpectedVersion $version -Attempts 72
         Confirm-HorizonRoute -Path $routePath -ExpectedRoute $route
 
         $next = $upstreams | ConvertTo-Json -Depth 10 | ConvertFrom-Json

@@ -12,6 +12,7 @@ const releaseSteps = new Map([
   ['upload', 'Uploading the app'],
   ['health', 'Checking staging'],
   ['promotion', 'Verifying promotion'],
+  ['recovery', 'Updating cross-region recovery'],
 ]);
 const eventLabels = new Map([
   ['release_progress', ['Release progress', 'info']],
@@ -19,6 +20,8 @@ const eventLabels = new Map([
   ['staging_failed', ['Staging failed', 'failure']],
   ['promotion_succeeded', ['Traffic switched', 'success']],
   ['promotion_failed', ['Promotion failed', 'failure']],
+  ['recovery_sync_succeeded', ['Cross-region copy verified', 'success']],
+  ['recovery_sync_failed', ['Cross-region sync failed', 'failure']],
   ['rollback_recovered', ['Rollback verified', 'success']],
   ['rollback_blocked', ['Rollback blocked', 'failure']],
   ['rollback_unverified', ['Rollback unverified', 'failure']],
@@ -59,7 +62,9 @@ function renderStatus(status) {
   const recovery = status.servingRecovery;
   element('live-route').dataset.environment = recovery ? 'recovery' : status.active.environment;
   const liveVersion = status.router.state === 'healthy' ? status.router.version : status.active.version;
-  element('active-release').textContent = recovery ? `Recovery · ${recovery.version}` : releaseLabel(status.active.environment, liveVersion);
+  element('active-release').textContent = recovery
+    ? `${releaseLabel(recovery.environment ?? status.active.environment, recovery.version)} (cross-region)`
+    : releaseLabel(status.active.environment, liveVersion);
   element('fallback-release').textContent = status.fallback
     ? releaseLabel(status.fallback.environment, status.fallback.version)
     : 'None recorded';
@@ -78,10 +83,11 @@ function renderStatus(status) {
   const standbyRecovery = status.recovery ?? {
     state: 'not_configured', version: null, detail: 'No recovery endpoint is registered.',
   };
-  element('recovery-version').textContent = standbyRecovery.version ?? '—';
+  element('recovery-version').textContent = releaseLabel(standbyRecovery.environment, standbyRecovery.version) || standbyRecovery.version || '—';
   showHealth('recovery-state', standbyRecovery);
+  const readiness = standbyRecovery.matchesProduction === false ? ' The registered copy does not match production.' : '';
   element('recovery-detail').textContent = standbyRecovery.region
-    ? `${regionName(standbyRecovery.region)}. ${standbyRecovery.detail}`
+    ? `${regionName(standbyRecovery.region)}. ${standbyRecovery.detail}${readiness}`
     : standbyRecovery.detail;
 }
 
@@ -106,10 +112,11 @@ function renderLatestRelease(event) {
 
   const stages = [...releaseSteps.keys()];
   const position = stages.indexOf(event?.step);
+  element('recovery-step').hidden = event?.step !== 'recovery';
   element('run-steps').hidden = !event?.runId || position === -1;
   if (position === -1 || !event?.runId) return;
   const failed = event.type.endsWith('_failed');
-  const passed = event.type === 'staging_passed' || event.type === 'promotion_succeeded';
+  const passed = event.type === 'staging_passed' || event.type === 'promotion_succeeded' || event.type === 'recovery_sync_succeeded';
   for (const [index, step] of stages.entries()) {
     const label = element(`step-${step}`);
     label.textContent = index < position ? 'Passed'

@@ -91,8 +91,13 @@ async function getStatus() {
     active,
     fallback,
     router,
-    servingRecovery: recoveryActive ? { region: recovery.region, version: recovery.version } : null,
-    recovery: recoveryHealth ? { ...recoveryHealth, region: recovery.region } : null,
+    servingRecovery: recoveryActive ? { region: recovery.region, environment: recovery.environment, version: recovery.version } : null,
+    recovery: recoveryHealth ? {
+      ...recoveryHealth,
+      region: recovery.region,
+      environment: recovery.environment,
+      matchesProduction: recovery.environment === active.environment && recovery.version === active.version,
+    } : null,
     simulatedOutage: existsSync(join(projectRoot, '.runtime/simulate-primary-outage')),
     environments: { blue, green },
   };

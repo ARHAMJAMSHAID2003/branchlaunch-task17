@@ -18,7 +18,7 @@ var tags = {
   environment: environment
   managedBy: 'Bicep'
   release: releaseVersion
-  demoStatus: 'verified'
+  demoStatus: 'updated'
 }
 
 resource group 'Microsoft.Resources/resourceGroups@2024-03-01' = {
